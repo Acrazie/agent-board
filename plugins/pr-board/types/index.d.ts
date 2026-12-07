@@ -25,6 +25,17 @@ export type Pr = {
   activity: PrActivity[]
 }
 
+/** A write the pane can ask of GitHub for one PR: close it, mark it ready for review, or put it back to draft. */
+export type PrAction = 'close' | 'ready' | 'draft'
+
+/** The one action in hand: waiting for its second press, running, or failed. */
+export type PrActionState = {
+  prId: string
+  kind: PrAction
+  status: 'confirm' | 'running' | 'error'
+  error?: string
+}
+
 export type PrLoad = {
   /** `idle` until the first answer; later what the last refresh found. */
   status: 'idle' | 'ok' | 'error'
@@ -65,6 +76,8 @@ declare module 'claude-code' {
       mode: 'all' | 'session'
       /** The PRs bound to this session's family, re-read on every refresh. Never stored. */
       family: FamilyLoad
+      /** The action asked on a PR, if any; one at a time. Never stored. */
+      action: PrActionState | null
     }
   }
 }

@@ -1,8 +1,9 @@
-import type { Pr, PrActivity } from '../types'
+import type { Pr, PrAction, PrActivity } from '../types'
 
-// The only commands the mod runs: read-only, fixed argv. The one value that
-// is not a constant is a PR id or a pageInfo cursor GitHub itself returned,
-// checked against ID_SHAPE and passed as the value of its own `-f` flag.
+// The only commands the mod runs, all with a fixed argv: the reads below, and
+// the three writes of ACTION_QUERIES. The one value that is not a constant is a
+// PR id or a pageInfo cursor GitHub itself returned, checked against ID_SHAPE
+// and passed as the value of its own `-f` flag.
 // The search is read page by page too, so no open PR is left out.
 const COMMENT_FIELDS = 'id author { login } body path line originalLine createdAt'
 const THREADS = `pageInfo { hasNextPage endCursor } nodes { comments(last: 20) { nodes { ${COMMENT_FIELDS} } } }`
@@ -13,7 +14,7 @@ const QUERY = `query($q: String!, $cursor: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       ... on PullRequest {
-        id number title url isDraft reviewDecision updatedAt
+        id number title url state isDraft reviewDecision updatedAt
         repository { nameWithOwner }
         latestOpinionatedReviews(first: 20) { nodes { state } }
         reviews(last: 20) { nodes { id author { login } state body submittedAt } }
@@ -57,6 +58,20 @@ export const threadsArgv = (id: string, cursor: string) => {
   return [...THREADS_ARGV, '-f', `id=${id}`, '-f', `cursor=${cursor}`]
 }
 
+const mutation = (field: string) => `mutation($id: ID!) { ${field}(input: { pullRequestId: $id }) { pullRequest { id } } }`
+
+/** The writes: one fixed mutation per action, on the PR whose id is its one value. */
+export const ACTION_QUERIES: Record<PrAction, string> = {
+  close: mutation('closePullRequest'),
+  ready: mutation('markPullRequestReadyForReview'),
+  draft: mutation('convertPullRequestToDraft'),
+}
+
+export const actionArgv = (action: PrAction, id: string) => {
+  if (!ID_SHAPE.test(id)) throw new Error('identifiant GitHub inattendu')
+  return ['gh', 'api', 'graphql', '-f', `query=${ACTION_QUERIES[action]}`, '-f', `id=${id}`]
+}
+
 export const ACTIVITY_LIMIT = 20
 
 type Author = { login?: string } | null
@@ -80,6 +95,7 @@ type Raw = {
   number: number
   title: string
   url: string
+  state: string
   isDraft: boolean
   reviewDecision: string | null
   updatedAt: string
@@ -180,7 +196,8 @@ export const fetchOpenPrs = async (run: Run): Promise<{ login: string; prs: Pr[]
   if (page === undefined) throw new Error('réponse de gh sans pagination')
   const prs: Pr[] = []
   for (const raw of raws) {
-    if (raw.id === undefined) continue
+    // The search index lags behind a PR just closed or merged; the PR's own state does not.
+    if (raw.id === undefined || raw.state !== 'OPEN') continue
     const items = [...activityOf(raw), ...inlineOf(raw.reviewThreads)]
     let page = raw.reviewThreads.pageInfo
     for (let pages = 0; page.hasNextPage; pages++) {
@@ -203,4 +220,9 @@ export const fetchOpenPrs = async (run: Run): Promise<{ login: string; prs: Pr[]
     })
   }
   return { login: clean(found.viewer.login), prs }
+}
+
+/** Closes the PR `id`, marks it ready for review or puts it back to draft; throws a readable message on any failure. */
+export const runAction = async (run: Run, action: PrAction, id: string) => {
+  await ask(run, actionArgv(action, id))
 }
