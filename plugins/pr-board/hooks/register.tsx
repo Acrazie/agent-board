@@ -1,9 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { FamilyLoad, Pr, PrLoad } from '../types'
+import type { FamilyLoad, Pr, PrAction, PrActionState, PrLoad } from '../types'
 import { isFaulted, withFault, withoutFault } from './faults'
-import { clean, fetchOpenPrs } from './github'
+import { clean, fetchOpenPrs, runAction } from './github'
 import { prKey, readFamilyPrs } from './sessions'
 
 const PANE = 'pr-board'
@@ -24,6 +24,8 @@ const faultedBands = atom({ plugin: 'pr-board', key: 'faultedBands' } as const, 
 // Toutes or Cette session, chosen again each time `/prs` opens the pane. Session memory only.
 const mode = atom({ plugin: 'pr-board', key: 'mode' } as const, 'all' as 'all' | 'session')
 const family = atom({ plugin: 'pr-board', key: 'family' } as const, { status: 'idle', prs: [] } as FamilyLoad)
+// The action asked on a PR: waiting for its second press, running, or failed. One at a time. Session memory only.
+const action = atom({ plugin: 'pr-board', key: 'action' } as const, null as PrActionState | null)
 
 const time = (iso: string) => iso.slice(0, 16).replace('T', ' ')
 /**
@@ -152,6 +154,8 @@ const closeHidden = async ($: EngineInterface, prs: Pr[]) => {
 }
 
 let isRefreshing = false
+// An action ended while a refresh was running: that refresh may hold the list as it was before, so one more follows it.
+let isRefreshWanted = false
 // `/prs` opened the pane: the next refresh to finish picks the mode it opens on.
 let isOpening = false
 
@@ -193,6 +197,9 @@ const refresh = async ($: EngineInterface) => {
       if (next.status === 'ok') {
         const { prs } = next
         await closeHidden($, prs)
+        // A confirmation or a failure shown on a PR that is no longer listed has no row left.
+        const asked = await read($, action)
+        if (asked && asked.status !== 'running' && !prs.some(pr => pr.id === asked.prId)) await update($, action, () => null)
         const openId = await read($, expanded)
         // Drop the PRs absent from this fresh result, and count what an
         // expanded PR now shows as seen, before the list is published.
@@ -210,8 +217,66 @@ const refresh = async ($: EngineInterface) => {
     await update($, load, (state): PrLoad => ({ ...state, isLoading: false })).catch(() => undefined)
   } finally {
     isRefreshing = false
+    if (isRefreshWanted) {
+      isRefreshWanted = false
+      void refresh($)
+    }
   }
 }
+
+// Closing a PR, or marking it ready (which notifies its reviewers), takes a second press; going back to draft does not.
+const needsConfirm = (kind: PrAction) => kind !== 'draft'
+
+/** The list as the action leaves it, shown until the next refresh confirms it. */
+const afterAction = (prs: Pr[], prId: string, kind: PrAction) =>
+  kind === 'close' ? prs.filter(pr => pr.id !== prId) : prs.map(pr => (pr.id === prId ? { ...pr, isDraft: kind === 'draft' } : pr))
+
+// The one write path: a PR the pane lists, one action at a time, through the fixed mutation of its kind.
+const runPrAction = async ($: EngineInterface, prId: string, kind: PrAction) => {
+  const isStarted = await inQueue(async () => {
+    if ((await read($, action))?.status === 'running') return false
+    if (!(await read($, load)).prs.some(pr => pr.id === prId)) {
+      await update($, action, () => null)
+      return false
+    }
+    await update($, action, (): PrActionState => ({ prId, kind, status: 'running' }))
+    return true
+  })
+  if (!isStarted) return
+  try {
+    await runAction(argv => $.process.run([...argv], { timeoutMs: 30_000 }), kind, prId)
+  } catch (error) {
+    await update($, action, (): PrActionState => ({ prId, kind, status: 'error', error: clean(error instanceof Error ? error.message : String(error)) }))
+    return
+  }
+  await inQueue(async () => {
+    await update($, action, () => null)
+    await update($, load, (state): PrLoad => ({ ...state, prs: afterAction(state.prs, prId, kind) }))
+    // A PR that left the list or changed section may no longer be drawn.
+    await closeHidden($, (await read($, load)).prs)
+  })
+  if (isRefreshing) isRefreshWanted = true
+  else void refresh($)
+}
+
+const askAction = ($: EngineInterface, prId: string, kind: PrAction) =>
+  needsConfirm(kind)
+    ? inQueue(async () => {
+        if ((await read($, action))?.status !== 'running') await update($, action, (): PrActionState => ({ prId, kind, status: 'confirm' }))
+      }).catch(() => undefined)
+    : runPrAction($, prId, kind).catch(() => undefined)
+
+const cancelAction = ($: EngineInterface) =>
+  inQueue(async () => {
+    if ((await read($, action))?.status !== 'running') await update($, action, () => null)
+  }).catch(() => undefined)
+
+const CONFIRM: Record<PrAction, string> = {
+  close: 'Fermer cette PR ?',
+  ready: 'Passer en ready for review ? Les reviewers seront notifiés.',
+  draft: 'Repasser en draft ?',
+}
+const RUNNING: Record<PrAction, string> = { close: 'fermeture…', ready: 'passage en ready…', draft: 'passage en draft…' }
 
 const toggle = ($: EngineInterface, pr: Pr) =>
   inQueue(async () => {
@@ -277,6 +342,8 @@ export const register: Register = on => {
     await $.command.register({ name: 'prs', description: 'Ouvre le panneau de vos PR ouvertes dans weeki-io' })
     // A reload: the failed Clients get their next try, and a pane opened before it keeps refreshing.
     await update($, faultedBands, () => [])
+    // An action the reload cut short left nothing running.
+    await update($, action, current => (current?.status === 'running' ? null : current))
     const state = await read($, load)
     if (state.status !== 'idle') {
       // A refresh the reload cut short left nothing running.
@@ -292,6 +359,7 @@ export const register: Register = on => {
       await update($, closedSections, () => [])
       await update($, mode, () => 'all')
       await update($, faultedBands, () => [])
+      await update($, action, current => (current?.status === 'running' ? current : null))
       await closeHidden($, (await read($, load)).prs)
     })
     isOpening = true
@@ -525,6 +593,46 @@ export const register: Register = on => {
     const rows = await read($, repoRows)
     const closed = await read($, closedSections)
     const badged = (pr: Pr) => openId !== pr.id && isNew(pr, state.login, seenAt[pr.id])
+    const asked = await read($, action)
+
+    // Under a PR's dim line: its actions, or the second press one of them waits for, or the one that runs.
+    const actionRow = (pr: Pr) => {
+      const mine = asked?.prId === pr.id ? asked : null
+      if (mine?.status === 'running') {
+        return (
+          <Text key={`acting:${pr.id}`} dimColor>
+            {RUNNING[mine.kind]}
+          </Text>
+        )
+      }
+      if (mine?.status === 'confirm') {
+        return (
+          <Box key={`confirm:${pr.id}`} flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="sm">
+            <Text>{CONFIRM[mine.kind]}</Text>
+            <Button key={`yes:${pr.id}`} variant="primary" onPress={() => void runPrAction($, pr.id, mine.kind).catch(() => undefined)}>
+              Confirmer
+            </Button>
+            <Button key={`no:${pr.id}`} dimColor onPress={() => void cancelAction($)}>
+              Annuler
+            </Button>
+          </Box>
+        )
+      }
+      const turn: PrAction = pr.isDraft ? 'ready' : 'draft'
+      return (
+        <Box key={`actions:${pr.id}`} flexDirection="column" alignItems="stretch">
+          {mine?.status === 'error' ? <Text color="red">Échec : {mine.error ?? 'erreur inconnue'}</Text> : null}
+          <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="sm">
+            <Button key={`act:${turn}:${pr.id}`} dimColor onPress={() => void askAction($, pr.id, turn)}>
+              {pr.isDraft ? 'Prête pour review' : 'Repasser en draft'}
+            </Button>
+            <Button key={`act:close:${pr.id}`} dimColor onPress={() => void askAction($, pr.id, 'close')}>
+              Fermer
+            </Button>
+          </Box>
+        </Box>
+      )
+    }
 
     const sections: { id: SectionId; title: string; prs: Pr[] }[] = [
       { id: 'fix', title: 'À corriger', prs: listed.filter(pr => sectionOf(pr) === 'fix') },
@@ -542,6 +650,7 @@ export const register: Register = on => {
           {badged(pr) ? ' · ' : ''}
           {badged(pr) ? <Text color="yellow">nouveau</Text> : null}
         </Text>
+        {actionRow(pr)}
         {isBand(`pr:${pr.id}`)
           ? band(`pr:${pr.id}`, openId === pr.id, <Text dimColor>Détails</Text>)
           : line(

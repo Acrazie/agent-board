@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Mounted } from 'claude-code/testing'
 
-import { FETCH_ARGV, ID_SHAPE, THREADS_ARGV } from '../hooks/github'
+import { ACTION_QUERIES, FETCH_ARGV, ID_SHAPE, THREADS_ARGV, actionArgv } from '../hooks/github'
 import { clockTime } from '../hooks/register'
 import { isFaulted, withFault, withoutFault } from '../hooks/faults'
 
@@ -37,6 +37,8 @@ type Raw = {
   repo: string
   updatedAt: string
   isDraft?: boolean
+  /** The PR's own state; `OPEN` unless given. */
+  state?: string
   reviewDecision?: string | null
   /** Each reviewer's latest decisive review, as GitHub's latestOpinionatedReviews. */
   latest?: { author: string; state: string }[]
@@ -66,6 +68,7 @@ const pr = (raw: Raw) => ({
   number: raw.number,
   title: raw.title,
   url: `https://github.com/weeki-io/${raw.repo}/pull/${raw.number}`,
+  state: raw.state ?? 'OPEN',
   isDraft: raw.isDraft ?? false,
   reviewDecision: raw.reviewDecision ?? null,
   updatedAt: raw.updatedAt,
@@ -2093,4 +2096,122 @@ test('a retried band fault is dropped for its load only', () => {
   expect(isFaulted(retried, 'load-1', 'band:refresh')).toBe(false)
   expect(isFaulted(retried, 'load-1', 'band:mode:all')).toBe(true)
   expect(withoutFault(records, 'load-2', 'band:refresh')).toEqual(records)
+})
+
+// A write answers with the PR's id; `gh.current` tells it from the search by its query.
+const WRITTEN: Answer = { exitCode: 0, stdout: JSON.stringify({ data: { done: { pullRequest: { id: 'P' } } } }), stderr: '' }
+const isWrite = (argv: readonly string[]) => argv[4]?.startsWith('query=mutation') === true
+const hasButton = async (ui: Ui, key: string) => (await ui.find({ type: 'Button', key })) !== undefined
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`actions (${surface}): a draft is marked ready only after Confirmer, through the fixed mutation on its id, and moves to Ouvertes`, async ($, on) => {
+    const clock = mock.clock(on, { now: Date.parse('2026-11-26T11:00:00Z') })
+    let listed = TODAY
+    const gh = { current: (argv: readonly string[]) => (isWrite(argv) ? WRITTEN : ok(listed)) }
+    const w = world(on, gh)
+    await $.command.run(PRS)
+    await clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await expandAll(ui)
+
+    // A draft offers ready, a ready PR offers draft, and both offer close.
+    expect(await hasButton(ui, 'act:ready:P6')).toBe(true)
+    expect(await hasButton(ui, 'act:draft:P6')).toBe(false)
+    expect(await hasButton(ui, 'act:draft:P7')).toBe(true)
+    expect(await hasButton(ui, 'act:close:P6')).toBe(true)
+
+    await ui.press({ key: 'act:ready:P6' })
+    expect(await ui.find({ type: 'Text', text: /^Passer en ready for review \?/ })).toBeDefined()
+    expect(await hasButton(ui, 'act:ready:P6')).toBe(false)
+    // Annuler writes nothing and brings the actions back.
+    await ui.press({ key: 'no:P6' })
+    expect(await hasButton(ui, 'act:ready:P6')).toBe(true)
+    expect(w.calls).toHaveLength(1)
+
+    await ui.press({ key: 'act:ready:P6' })
+    expect(w.calls).toHaveLength(1)
+    listed = TODAY.map(one => (one.id === 'P6' ? { ...one, isDraft: false } : one))
+    await ui.press({ key: 'yes:P6' })
+    await clock.settle()
+
+    expect(w.calls[1]).toEqual(['gh', 'api', 'graphql', '-f', `query=${ACTION_QUERIES.ready}`, '-f', 'id=P6'])
+    // A refresh follows the write.
+    expect(w.calls.slice(2)).toEqual([[...FETCH_ARGV]])
+    expect(await headsOf(ui)).toEqual(['∨ À corriger 1', '∨ Ouvertes 3'])
+    expect(w.forbidden).toEqual([])
+    await ui.unmount()
+  })
+
+  test(`actions (${surface}): Fermer closes after Confirmer, and the PR leaves the list even while the search still returns it`, async ($, on) => {
+    const clock = mock.clock(on, { now: Date.parse('2026-11-26T11:00:00Z') })
+    let listed = TODAY
+    const gh = { current: (argv: readonly string[]) => (isWrite(argv) ? WRITTEN : ok(listed)) }
+    const w = world(on, gh)
+    await $.command.run(PRS)
+    await clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await expandAll(ui)
+
+    await ui.press({ key: 'act:close:P7' })
+    expect(await ui.find({ type: 'Text', text: 'Fermer cette PR ?' })).toBeDefined()
+    expect(w.calls).toHaveLength(1)
+    // GitHub's search index is late: it still returns the PR, now closed.
+    listed = TODAY.map(one => (one.id === 'P7' ? { ...one, state: 'CLOSED' } : one))
+    await ui.press({ key: 'yes:P7' })
+    await clock.settle()
+
+    expect(w.calls[1]).toEqual(['gh', 'api', 'graphql', '-f', `query=${ACTION_QUERIES.close}`, '-f', 'id=P7'])
+    expect(await headsOf(ui)).toEqual(['∨ À corriger 1', '∨ Ouvertes 1', '∨ Drafts 1'])
+    expect(await keysOf(ui, 'pr:')).not.toContain('pr:P7')
+    await ui.unmount()
+  })
+
+  test(`actions (${surface}): Repasser en draft runs at the first press`, async ($, on) => {
+    const clock = mock.clock(on, { now: Date.parse('2026-11-26T11:00:00Z') })
+    let listed = TODAY
+    const gh = { current: (argv: readonly string[]) => (isWrite(argv) ? WRITTEN : ok(listed)) }
+    const w = world(on, gh)
+    await $.command.run(PRS)
+    await clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await expandAll(ui)
+
+    listed = TODAY.map(one => (one.id === 'P7' ? { ...one, isDraft: true } : one))
+    await ui.press({ key: 'act:draft:P7' })
+    await clock.settle()
+
+    expect(w.calls[1]).toEqual(['gh', 'api', 'graphql', '-f', `query=${ACTION_QUERIES.draft}`, '-f', 'id=P7'])
+    expect(await headsOf(ui)).toEqual(['∨ À corriger 1', '∨ Ouvertes 1', '∨ Drafts 2'])
+    await ui.unmount()
+  })
+
+  test(`actions (${surface}): a write gh refuses shows the failure on the PR, changes nothing and keeps its actions`, async ($, on) => {
+    const clock = mock.clock(on, { now: Date.parse('2026-11-26T11:00:00Z') })
+    const gh = { current: (argv: readonly string[]): Answer => (isWrite(argv) ? { exitCode: 1, stdout: '', stderr: 'GraphQL: no rights on this PR\n' } : ok(TODAY)) }
+    const w = world(on, gh)
+    await $.command.run(PRS)
+    await clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await expandAll(ui)
+
+    await ui.press({ key: 'act:close:P7' })
+    await ui.press({ key: 'yes:P7' })
+    await clock.settle()
+
+    expect(await ui.find({ type: 'Text', text: 'Échec : gh a échoué : GraphQL: no rights on this PR' })).toBeDefined()
+    expect(await hasButton(ui, 'act:close:P7')).toBe(true)
+    expect(await headsOf(ui)).toEqual(['∨ À corriger 1', '∨ Ouvertes 2', '∨ Drafts 1'])
+    // The failed write is not followed by a refresh.
+    expect(w.calls).toHaveLength(2)
+    await ui.unmount()
+  })
+}
+
+test('actions: three fixed mutations, and an id outside the strict pattern never reaches a command', () => {
+  expect(Object.keys(ACTION_QUERIES).sort()).toEqual(['close', 'draft', 'ready'])
+  expect(ACTION_QUERIES.close).toContain('closePullRequest(input: { pullRequestId: $id })')
+  expect(ACTION_QUERIES.ready).toContain('markPullRequestReadyForReview(input: { pullRequestId: $id })')
+  expect(ACTION_QUERIES.draft).toContain('convertPullRequestToDraft(input: { pullRequestId: $id })')
+  expect(() => actionArgv('close', 'P7 -f query=x')).toThrow()
+  expect(() => actionArgv('close', '')).toThrow()
 })
