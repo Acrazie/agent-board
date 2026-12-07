@@ -333,6 +333,29 @@ const armTimer = ($: EngineInterface) => {
   $.clock.every(REFRESH_MS, () => void refresh($))
 }
 
+// The line the dashboard's server prints once it listens, or once it found one already listening.
+const DASHBOARD_URL = /pr-board dashboard: (http:\/\/127\.0\.0\.1:\d+\/)/
+
+/**
+ * Starts the dashboard's server (`dashboard/server.mjs`) as a child of this load and has it open the browser;
+ * resolves its address once the server says it. The child's output goes on being read after that, which is
+ * what keeps it running, until a reload or the session's end stops it. A dashboard already listening is the
+ * one the browser opens, and the child ends by itself.
+ */
+const openDashboard = ($: EngineInterface) =>
+  new Promise<string>((resolve, reject) => {
+    void (async () => {
+      let said = ''
+      for await (const chunk of $.process.spawn({ argv: ['node', `${$.plugin.root}/dashboard/server.mjs`, '--open'] })) {
+        said += chunk.text
+        const url = DASHBOARD_URL.exec(said)?.[1]
+        if (url) resolve(url)
+      }
+      // The child ended: a failure when it never gave its address, nothing more to say when it did.
+      reject(new Error(clean(said.trim().split('\n').pop() ?? '') || 'le serveur s’est arrêté sans rien dire'))
+    })().catch(reject)
+  })
+
 export const register: Register = on => {
   loadId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
   isTimerOn = false
@@ -340,6 +363,7 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'prs', description: 'Ouvre le panneau de vos PR ouvertes dans weeki-io' })
+    await $.command.register({ name: 'prs-dashboard', description: 'Ouvre le dashboard de vos PR dans le navigateur, servi en local' })
     // A reload: the failed Clients get their next try, and a pane opened before it keeps refreshing.
     await update($, faultedBands, () => [])
     // An action the reload cut short left nothing running.
@@ -367,6 +391,14 @@ export const register: Register = on => {
     void refresh($)
     armTimer($)
     return { text: isPlaced ? 'Panneau des PR ouvert.' : 'Aucune surface ne peut afficher le panneau des PR.' }
+  })
+
+  on('command.run', { command: 'prs-dashboard' }, async $ => {
+    try {
+      return { text: `Dashboard des PR ouvert : ${await openDashboard($)}` }
+    } catch (error) {
+      return { text: `Impossible de lancer le dashboard : ${clean(error instanceof Error ? error.message : String(error))}` }
+    }
   })
 
   // A press on a repository band's Client region (`band.tsx`): the same queued toggle as its Button,

@@ -2215,3 +2215,34 @@ test('actions: three fixed mutations, and an id outside the strict pattern never
   expect(() => actionArgv('close', 'P7 -f query=x')).toThrow()
   expect(() => actionArgv('close', '')).toThrow()
 })
+
+const DASHBOARD = { ...PRS, command: 'prs-dashboard' } as const
+
+test('/prs-dashboard starts the server of the mod\'s own folder with --open and answers the address it prints', async ($, on) => {
+  const spawned: (readonly string[])[] = []
+  on('process.spawn', async function* (_, e) {
+    spawned.push(e.argv)
+    yield { stream: 'stdout' as const, text: 'pr-board dash' }
+    yield { stream: 'stdout' as const, text: 'board: http://127.0.0.1:4780/\n' }
+    return { value: { code: 0, signal: null } }
+  })
+
+  const answer = await $.command.run(DASHBOARD)
+
+  expect(answer).toMatchObject({ text: 'Dashboard des PR ouvert : http://127.0.0.1:4780/' })
+  expect(spawned).toHaveLength(1)
+  expect(spawned[0]?.[0]).toBe('node')
+  expect(spawned[0]?.[1]).toMatch(/\/dashboard\/server\.mjs$/)
+  expect(spawned[0]?.slice(2)).toEqual(['--open'])
+})
+
+test('/prs-dashboard says why when the server ends without an address', async ($, on) => {
+  on('process.spawn', async function* () {
+    yield { stream: 'stderr' as const, text: 'pr-board dashboard: le port 4780 est pris par un autre programme\n' }
+    return { value: { code: 1, signal: null } }
+  })
+
+  const answer = await $.command.run(DASHBOARD)
+
+  expect(answer).toMatchObject({ text: 'Impossible de lancer le dashboard : pr-board dashboard: le port 4780 est pris par un autre programme' })
+})

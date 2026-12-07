@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pull requests</title>
+<style nonce="__NONCE__">
+  :root {
+    color-scheme: light dark;
+    --bg: #faf9f5;
+    --text: #1f1e1d;
+    --dim: #73726c;
+    --link: #1f1e1d;
+    --band: #8e8e9326;
+    --band-hover: #8e8e9340;
+    --new: #a16207;
+    --error: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #262624;
+      --text: #f5f4ef;
+      --dim: #a6a39a;
+      --link: #f5f4ef;
+      --new: #e5c07b;
+      --error: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; padding: 24px 16px 64px; display: flex; flex-direction: column; gap: 16px; }
+  h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; text-align: left; }
+  button:focus-visible, a:focus-visible { outline: 2px solid #8e8e93; outline-offset: 2px; }
+  .dim { color: var(--dim); }
+  .new { color: var(--new); }
+  .error { color: var(--error); }
+  .bold { font-weight: 600; }
+  .col { display: flex; flex-direction: column; align-items: stretch; }
+  .gap-lg { gap: 16px; }
+  .gap-md { gap: 8px; }
+  .row { display: flex; flex-direction: row; align-items: center; column-gap: 6px; width: 100%; }
+  .top { column-gap: 8px; row-gap: 8px; flex-wrap: wrap; }
+  .grow { flex: 1 1 0; }
+  .shrink { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .indent { padding-left: 16px; }
+  /* The mod's band: a rounded translucent grey row that is the control as a whole. */
+  .band {
+    display: flex; flex-direction: row; align-items: center; column-gap: 6px; width: 100%;
+    background: var(--band); border: 1px solid var(--band); border-radius: 8px; padding: 4px 8px;
+  }
+  .band:hover { background: var(--band-hover); border-color: var(--band-hover); }
+  .tab { justify-content: center; flex: 1 1 0; width: auto; }
+  .tab.icon { flex: 0 0 auto; background: none; }
+  .tab.icon:hover { background: var(--band-hover); }
+  .head { display: inline-flex; align-items: center; column-gap: 6px; color: var(--dim); }
+  .chevron { width: 14px; height: 14px; flex: none; }
+  .title { color: var(--link); text-decoration: none; overflow-wrap: anywhere; }
+  .title:hover { text-decoration: underline; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; row-gap: 4px; margin: 4px 0; }
+  .action { color: var(--dim); border: 1px solid var(--band-hover); border-radius: 6px; padding: 1px 8px; }
+  .action:hover { background: var(--band); color: var(--text); }
+  .action.primary { color: var(--text); background: var(--band-hover); }
+  .details { padding-left: 16px; }
+  .item { margin-top: 10px; }
+  .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script type="module" nonce="__NONCE__">
+// A module, so its names are its own and none meets a property of `window` (`top`).
+const TOKEN = '__TOKEN__'
+const REFRESH_MS = 2 * 60 * 1000
+const SEEN_KEY = 'pr-board:seen'
+const SECTIONS = [['fix', 'À corriger'], ['open', 'Ouvertes'], ['draft', 'Drafts']]
+const CONFIRM = { close: 'Fermer cette PR ?', ready: 'Passer en ready for review ? Les reviewers seront notifiés.' }
+const RUNNING = { close: 'fermeture…', ready: 'passage en ready…', draft: 'passage en draft…' }
+const SVG = 'http://www.w3.org/2000/svg'
+const CHEVRON_RIGHT = 'M6 4l4 4-4 4'
+const CHEVRON_DOWN = 'M4 6l4 4 4-4'
+const REFRESH_ICON = 'M13 8a5 5 0 1 1-1.5-3.5M13 2.5V5h-2.5'
+
+// What the page holds, as the pane does: the list, what is expanded, the action in hand. Only `seen` is stored.
+let load = { status: 'idle', isLoading: false, prs: [] }
+let expanded = null
+let repoRows = {}
+let closedSections = []
+let action = null
+let seen = readSeen()
+let isRefreshing = false
+let isRefreshWanted = false
+
+function readSeen() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(SEEN_KEY) ?? '{}')
+    return stored !== null && typeof stored === 'object' && !Array.isArray(stored) ? stored : {}
+  } catch {
+    return {}
+  }
+}
+function writeSeen() {
+  try {
+    localStorage.setItem(SEEN_KEY, JSON.stringify(seen))
+  } catch {
+    // Losing the stored copy only brings the badges back.
+  }
+}
+
+const sectionOf = pr => (pr.needsChanges ? 'fix' : pr.isDraft ? 'draft' : 'open')
+const isRepoOpen = (section, repo) => repoRows[`${section}:${repo}`] ?? section === 'fix'
+const shortRepo = repo => repo.replace(/^weeki-io\//, '')
+const time = iso => iso.slice(0, 16).replace('T', ' ')
+const localTime = iso => new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+const ago = ms => {
+  const minutes = Math.floor(Math.max(0, ms) / 60000)
+  if (minutes < 1) return "à l'instant"
+  if (minutes < 60) return `il y a ${minutes} min`
+  const hours = Math.floor(minutes / 60)
+  return hours < 24 ? `il y a ${hours} h` : `il y a ${Math.floor(hours / 24)} j`
+}
+const byRepo = prs => {
+  const groups = new Map()
+  for (const pr of [...prs].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))) groups.set(pr.repo, [...(groups.get(pr.repo) ?? []), pr])
+  return [...groups]
+}
+const isNew = pr => pr.activity.some(item => item.author !== load.login && (seen[pr.id] === undefined || Date.parse(item.at) > Date.parse(seen[pr.id])))
+const badged = pr => expanded !== pr.id && isNew(pr)
+/** Counts what an expanded PR shows as seen: only Détails clears a badge. */
+const stamp = pr => {
+  if (!pr || pr.activity.length === 0) return
+  const latest = pr.activity.reduce((at, item) => (item.at > at ? item.at : at), pr.activity[0].at)
+  if (seen[pr.id] === undefined || Date.parse(latest) > Date.parse(seen[pr.id])) seen[pr.id] = latest
+  writeSeen()
+}
+/** A PR whose section or repository row is collapsed, or that left the list, is no longer expanded. */
+const closeHidden = () => {
+  const pr = load.prs.find(one => one.id === expanded)
+  if (!pr || closedSections.includes(sectionOf(pr)) || !isRepoOpen(sectionOf(pr), pr.repo)) expanded = null
+}
+
+async function api(method, path, body) {
+  try {
+    const answer = await fetch(path, {
+      method,
+      headers: { 'X-PR-Board-Token': TOKEN, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    const data = await answer.json()
+    return answer.ok ? { ok: true, data } : { ok: false, error: String(data.error ?? `erreur ${answer.status}`) }
+  } catch {
+    return { ok: false, error: 'le serveur du dashboard ne répond pas' }
+  }
+}
+
+async function refresh() {
+  if (isRefreshing) return
+  isRefreshing = true
+  load = { ...load, isLoading: true }
+  render()
+  const answer = await api('GET', '/api/prs')
+  if (answer.ok) {
+    load = { status: 'ok', isLoading: false, prs: answer.data.prs, login: answer.data.login, fetchedAt: answer.data.fetchedAt }
+    closeHidden()
+    seen = Object.fromEntries(Object.entries(seen).filter(([id]) => load.prs.some(pr => pr.id === id)))
+    stamp(load.prs.find(pr => pr.id === expanded))
+    writeSeen()
+    if (action && action.status !== 'running' && !load.prs.some(pr => pr.id === action.prId)) action = null
+  } else {
+    load = { status: 'error', isLoading: false, prs: [], error: answer.error }
+  }
+  isRefreshing = false
+  render()
+  if (isRefreshWanted) {
+    isRefreshWanted = false
+    void refresh()
+  }
+}
+
+async function runAction(prId, kind) {
+  if (action?.status === 'running') return
+  action = { prId, kind, status: 'running' }
+  render()
+  const answer = await api('POST', '/api/action', { id: prId, action: kind })
+  if (!answer.ok) {
+    action = { prId, kind, status: 'error', error: answer.error }
+    render()
+    return
+  }
+  action = null
+  load = { ...load, prs: kind === 'close' ? load.prs.filter(pr => pr.id !== prId) : load.prs.map(pr => (pr.id === prId ? { ...pr, isDraft: kind === 'draft' } : pr)) }
+  closeHidden()
+  render()
+  if (isRefreshing) isRefreshWanted = true
+  else void refresh()
+}
+// Closing a PR, or marking it ready (which notifies its reviewers), takes a second press; going back to draft does not.
+function askAction(prId, kind) {
+  if (action?.status === 'running') return
+  if (kind === 'draft') return void runAction(prId, kind)
+  action = { prId, kind, status: 'confirm' }
+  render()
+}
+
+function toggleDetails(pr) {
+  expanded = expanded === pr.id ? null : pr.id
+  if (expanded) stamp(pr)
+  render()
+}
+function toggleRepo(section, repo) {
+  repoRows = { ...repoRows, [`${section}:${repo}`]: !isRepoOpen(section, repo) }
+  closeHidden()
+  render()
+}
+function toggleSection(section) {
+  closedSections = closedSections.includes(section) ? closedSections.filter(id => id !== section) : [...closedSections, section]
+  closeHidden()
+  render()
+}
+
+// Everything GitHub sends is set as text, never as markup.
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag)
+  for (const [name, value] of Object.entries(props)) {
+    if (name === 'class') node.className = value
+    else if (name === 'onclick') node.addEventListener('click', value)
+    else if (name === 'key') node.dataset.key = value
+    else node.setAttribute(name, value)
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue
+    node.append(typeof child === 'string' ? document.createTextNode(child) : child)
+  }
+  return node
+}
+function icon(path, label) {
+  const svg = document.createElementNS(SVG, 'svg')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('class', 'chevron')
+  svg.setAttribute('role', 'img')
+  svg.setAttribute('aria-label', label)
+  const shape = document.createElementNS(SVG, 'path')
+  for (const [name, value] of Object.entries({ d: path, fill: 'none', stroke: '#8E8E93', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })) shape.setAttribute(name, value)
+  svg.append(shape)
+  return svg
+}
+const chevron = isOpen => icon(isOpen ? CHEVRON_DOWN : CHEVRON_RIGHT, isOpen ? 'déplié' : 'replié')
+
+function top() {
+  const count = load.status === 'ok' ? ` ${load.prs.length}` : ''
+  return el('div', { class: 'row top' },
+    el('div', { class: 'band tab' }, `Toutes${count}`),
+    el('span', { class: 'dim' }, load.isLoading ? 'actualisation…' : load.fetchedAt ? localTime(load.fetchedAt) : ''),
+    el('button', { class: 'band tab icon', key: 'refresh', title: 'Actualiser (r)', onclick: () => void refresh() }, icon(REFRESH_ICON, 'Actualiser')),
+  )
+}
+
+function actionRow(pr) {
+  const mine = action?.prId === pr.id ? action : null
+  if (mine?.status === 'running') return el('div', { class: 'actions dim' }, RUNNING[mine.kind])
+  if (mine?.status === 'confirm') {
+    return el('div', { class: 'actions' },
+      el('span', {}, CONFIRM[mine.kind]),
+      el('button', { class: 'action primary', key: `yes:${pr.id}`, onclick: () => void runAction(pr.id, mine.kind) }, 'Confirmer'),
+      el('button', { class: 'action', key: `no:${pr.id}`, onclick: () => { action = null; render() } }, 'Annuler'),
+    )
+  }
+  const turn = pr.isDraft ? 'ready' : 'draft'
+  return el('div', { class: 'col' },
+    mine?.status === 'error' ? el('span', { class: 'error' }, `Échec : ${mine.error ?? 'erreur inconnue'}`) : null,
+    el('div', { class: 'actions' },
+      el('button', { class: 'action', key: `act:${turn}:${pr.id}`, onclick: () => askAction(pr.id, turn) }, pr.isDraft ? 'Prête pour review' : 'Repasser en draft'),
+      el('button', { class: 'action', key: `act:close:${pr.id}`, onclick: () => askAction(pr.id, 'close') }, 'Fermer'),
+    ),
+  )
+}
+
+function prRow(pr, now) {
+  const isOpen = expanded === pr.id
+  const title = /^https:\/\/github\.com\//.test(pr.url)
+    ? el('a', { class: 'title', href: pr.url, target: '_blank', rel: 'noopener noreferrer' }, pr.title)
+    : el('span', { class: 'title' }, pr.title)
+  return el('div', { class: 'col' },
+    title,
+    el('span', { class: 'dim' }, `#${pr.number}${pr.isDraft ? ' · draft' : ''} · mise à jour ${ago(now - Date.parse(pr.updatedAt))}`, badged(pr) ? [' · ', el('span', { class: 'new' }, 'nouveau')] : null),
+    actionRow(pr),
+    el('button', { class: 'band', key: `pr:${pr.id}`, 'aria-expanded': String(isOpen), onclick: () => toggleDetails(pr) }, chevron(isOpen), el('span', { class: 'dim' }, 'Détails')),
+    isOpen
+      ? el('div', { class: 'details col' },
+          pr.activity.length === 0 ? el('span', { class: 'dim' }, 'Aucune revue ni commentaire.') : null,
+          pr.activity.map(item =>
+            el('div', { class: 'item col' },
+              el('span', { class: 'dim' }, `${item.author}${item.state ? ` · ${item.state}` : ''}${item.path ? ` · ${item.path}${item.line !== undefined ? `:${item.line}` : ''}` : ''} · ${time(item.at)}`),
+              el('span', { class: 'body' }, item.text),
+            ),
+          ),
+        )
+      : null,
+  )
+}
+
+function repoRow(section, repo, prs, now) {
+  const isOpen = isRepoOpen(section, repo)
+  return el('div', { class: 'col gap-md' },
+    el('button', { class: 'band', key: `repo:${section}:${repo}`, 'aria-expanded': String(isOpen), onclick: () => toggleRepo(section, repo) },
+      chevron(isOpen),
+      el('span', { class: 'shrink' }, shortRepo(repo)),
+      el('span', { class: 'grow' }),
+      el('span', { class: 'dim' }, String(prs.length)),
+      !isOpen && prs.some(badged) ? el('span', { class: 'new' }, 'nouveau') : null,
+    ),
+    isOpen ? el('div', { class: 'col gap-md indent' }, prs.map(pr => prRow(pr, now))) : null,
+  )
+}
+
+function body() {
+  if (load.status === 'error') {
+    return [
+      el('span', { class: 'error bold' }, 'Impossible de lire vos PR'),
+      el('span', {}, load.error ?? 'erreur inconnue'),
+      el('span', { class: 'dim' }, 'Vérifiez `gh auth status`, puis actualisez.'),
+    ]
+  }
+  if (load.status !== 'ok') return [el('span', { class: 'dim' }, 'Chargement des PR…')]
+  if (load.prs.length === 0) return [el('span', {}, 'Aucune PR ouverte dans weeki-io.')]
+  const now = Date.now()
+  return SECTIONS.map(([id, title]) => ({ id, title, prs: load.prs.filter(pr => sectionOf(pr) === id) }))
+    .filter(section => section.prs.length > 0)
+    .map(section => {
+      const isOpen = !closedSections.includes(section.id)
+      return el('div', { class: 'col gap-md' },
+        el('div', { class: 'row' },
+          el('button', { class: 'head', key: `head:${section.id}`, 'aria-expanded': String(isOpen), onclick: () => toggleSection(section.id) }, chevron(isOpen), section.title),
+          el('span', { class: 'dim' }, String(section.prs.length)),
+          !isOpen && section.prs.some(badged) ? el('span', { class: 'new' }, 'nouveau') : null,
+        ),
+        isOpen ? byRepo(section.prs).map(([repo, prs]) => repoRow(section.id, repo, prs, now)) : null,
+      )
+    })
+}
+
+function render() {
+  const app = document.getElementById('app')
+  // The control that had the focus keeps it across a redraw.
+  const focused = document.activeElement?.dataset?.key
+  app.replaceChildren(el('h1', {}, 'Pull requests'), top(), ...body())
+  if (focused) [...app.querySelectorAll('[data-key]')].find(node => node.dataset.key === focused)?.focus()
+}
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'r' && !event.ctrlKey && !event.metaKey && !event.altKey) void refresh()
+})
+setInterval(() => void refresh(), REFRESH_MS)
+void refresh()
+</script>
+</body>
+</html>
