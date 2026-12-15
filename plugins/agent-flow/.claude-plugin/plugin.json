@@ -1,0 +1,8 @@
+{
+  "name": "agent-flow",
+  "version": "0.1.0",
+  "description": "Live tree of the session's subagents in a side pane: who spawned whom, the messages between them and the reports they send back",
+  "author": { "name": "Acrazie" },
+  "repository": "https://github.com/Acrazie/agent-board",
+  "types": "./types/index.d.ts"
+}

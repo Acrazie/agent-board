@@ -21,6 +21,11 @@
       "name": "pr-board",
       "source": "./plugins/pr-board",
       "description": "Side pane of your open weeki-io pull requests: changes requested first, a badge on new reviews, reviews and comments inline"
+    },
+    {
+      "name": "agent-flow",
+      "source": "./plugins/agent-flow",
+      "description": "Live tree of the session's subagents in a side pane: who spawned whom, the messages between them and the reports they send back"
     }
   ]
 }
