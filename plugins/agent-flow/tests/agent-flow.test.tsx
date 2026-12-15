@@ -153,6 +153,7 @@ test('helpers', () => {
   expect(partyOf(list, 'scout')).toBe('b1')
   expect(partyOf(list, 'a1')).toBe('a1')
   expect(partyOf(list, 'local_123')).toBe('local_123')
+  expect(partyOf(list, 'scout [be91cd]')).toBe('b1')
   expect(partyLabel(list, 'main')).toBe('principal')
   expect(partyLabel(list, 'a1')).toBe('Explore · Find auth code')
   expect(elapsed(75_000)).toBe('1 min 15')

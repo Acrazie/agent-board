@@ -21,8 +21,12 @@ export const cut = (text: string, max: number) => {
 
 export const xml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-export const partyOf = (list: readonly FlowAgent[], to: string): FlowParty =>
-  list.find(agent => agent.id === to)?.id ?? [...list].reverse().find(agent => agent.name === to)?.id ?? to
+const withoutRef = (to: string) => to.replace(/\s*\[[^\]]*\]$/, '')
+
+export const partyOf = (list: readonly FlowAgent[], to: string): FlowParty => {
+  const name = withoutRef(to)
+  return list.find(agent => agent.id === name)?.id ?? [...list].reverse().find(agent => agent.name === name)?.id ?? to
+}
 
 export const partyLabel = (list: readonly FlowAgent[], party: FlowParty) => {
   if (party === MAIN) return 'principal'
