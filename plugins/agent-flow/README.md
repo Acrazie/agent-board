@@ -10,7 +10,7 @@ A Claude Code mod that draws the subagents of the current session as a live tree
 - **Hover** a card, a link or a bubble to read the prompt the agent got, the last messages and its report.
 - **Under the tree**: a color legend, one dim line per running agent with its elapsed time, tool count and latest tool, and **Derniers échanges**, a collapsible section (closed at first) with the 5 latest messages and reports.
 - **Terminal**: the same tree as text, with one line per message link.
-- The tree and the exchanges are kept for the session and cleared by `/clear`. The tree shows the 40 most recent agents and the 40 most recently active message links.
+- The tree shows the 40 most recent agents and the 40 most recently active message links.
 
 UI labels are in French.
 
@@ -27,7 +27,8 @@ Answer `y` to add the marketplace, then pick a scope (user scope loads it in eve
 ## Notes
 
 - Only what happens after the mod loads is drawn: agents that ran before are not in the tree.
-- A workflow's agents, teammates and remote agents send no report event, so their link changes color when their turn ends but never points back.
+- An agent woken again (by SendMessage or a resume) stays under the agent that spawned it.
+- A message addressed as `name [ref]` is drawn to the most recent agent of that name.
 - The drawing changes only on a spawn, a message, a report or a status change; the running times tick in the text lines under it.
 
 ## Develop

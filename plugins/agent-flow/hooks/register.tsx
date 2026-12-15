@@ -109,7 +109,7 @@ export const register: Register = on => {
     const at = await $.clock.now()
     await changeAgent($, id, agent => ({
       ...(isResume ? withStatus(agent, 'running', at) : agent),
-      ...(e.parentAgentId !== undefined ? { parentId: e.parentAgentId } : {}),
+      ...(!isResume && e.parentAgentId !== undefined ? { parentId: e.parentAgentId } : {}),
       ...(e.name !== undefined ? { name: e.name } : {}),
       type: e.subagentType,
       description: e.description,

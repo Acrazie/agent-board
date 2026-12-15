@@ -33,7 +33,7 @@ const IDS: Record<string, string> = { 'Find auth code': 'a1', 'Check tests': 'b1
 const engine = (on: On) => {
   on('command.register', () => ({ value: { command: 'agent-flow' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('agent.spawn', (_$, e) => ({ model: 'claude-haiku-5-5', agentId: IDS[e.description] ?? 'x1' }))
+  on('agent.spawn', (_$, e) => ({ model: 'claude-haiku-5-5', agentId: e.resume?.agentId ?? IDS[e.description] ?? 'x1' }))
   on('tool.call', () => ({ result: {} }))
   on('session.send', () => ({ isDelivered: true }))
   on('agent.report', (_$, e) => ({ text: e.text }))
@@ -127,6 +127,17 @@ test('a child that ended before its spawn is written stays ended', async ($, on)
   expect(lines.some(line => /^└─ Explore · Find auth code — terminé/.test(line))).toBe(true)
   expect(lines.some(line => /^au repos/.test(line))).toBe(true)
   await ui.unmount()
+})
+
+test('an agent woken by another agent stays under the one that spawned it', async ($, on) => {
+  mock.clock(on)
+  engine(on)
+  await play($)
+  await $.agent.spawn({ ...SPAWN, prompt: 'Auth lives in middleware/auth.ts', description: 'Plan the fix', subagentType: 'Plan', parentAgentId: 'b1', resume: { agentId: 'c1' } })
+
+  const terminal = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const lines = await texts(terminal)
+  expect(lines.some(line => /^└─ planner\b/.test(line))).toBe(true)
 })
 
 test('the empty pane says what will appear', async ($, on) => {
